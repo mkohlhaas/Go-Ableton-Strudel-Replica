@@ -15,7 +15,7 @@ The user edits one `arrangement.yaml` in Neovim. The daemon notices every save, 
 |---|---|
 | Control plane | **Go** — user's preferred language: YAML compiler, pattern engine, session/arrangement state, clock, `ctl` CLI, TUI, control-socket server |
 | Audio host | **Rust** (`clack-host`), kept small and stable behind a versioned protocol: CLAP loading, sample-accurate event dispatch, mixer, limiter, audio output |
-| Surge hosting | One **Surge XT CLAP instance per track** (`/usr/lib/clap/Surge XT.clap`), patch loaded as CLAP plugin state. No Scene A/B channel routing |
+| Surge hosting | One **Surge XT CLAP instance per track** (`/usr/lib/clap/Surge XT.clap`), patch loaded as CLAP plugin state, using the main `Output` port. No routing of Surge XT's internal Scene A/B as separate tracks via MIDI channels or the per-scene output ports (a patch may still use Dual/Split mode internally) |
 | Timing | Go owns musical time; the Rust host owns the sample clock. Events are sent stamped with absolute sample frames 50–100 ms ahead and dispatched at the stamped frame. Surge XT quantises CLAP events to its internal 32-sample block (`floor(frame/32)*32`, up to 31 samples early at 48 kHz); host blocks must be multiples of 32 (see `docs/m0-findings.md`) |
 | Transports | **No OSC at runtime.** No `surge-xt-cli`, no `pw-link` wiring, no PipeWire `filter-chain`, no launcher script |
 | UI | **Neovim plugin (Lua)** as primary UI over a JSON state stream; **Go TUI** (Bubble Tea) built early as the maintainable first client and fallback; optional browser monitor much later. No Wails, no Svelte/TypeScript, no JavaScript runtime anywhere in the product |
