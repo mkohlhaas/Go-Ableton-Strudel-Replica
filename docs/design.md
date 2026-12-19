@@ -207,7 +207,7 @@ arrangement:            # optional, later milestone (read-only timeline first)
 | **M1** | Audio host + protocol + timing test | Live JACK/PipeWire output, 1–4 Surge instances, Unix-socket control, raw `param_list`, patch state loading and live boundary ordering; loopback recording confirms onsets at requested frames under the agreed timing policy (including Surge's 32-sample grid); no xruns at 128 frames; late-event/xrun reporting |
 | **M2** | Go core + TUI | YAML v1 compile/validate with spans (including embedded Surge parameter catalog for alias checks), pattern engine + conformance vectors, clock→frame mapping, quantized scene launch, follow actions, panic; fsnotify hot reload (debounced, directory watch, invalid-save retention); testable against a fake host; minimal TUI visible |
 | **M3** | Neovim plugin | State stream consumed; in-buffer highlights with revision guard; Now Playing, Session and Arrangement panels; diagnostics; keymaps |
-| **M4** | Rig polish | Host supervision/restart with state restore, patch/alias validation from the host param list, built-in lookahead limiter, meters, setlist/folder loading, `--validate` |
+| **M4** | Rig polish | Host supervision/restart with state restore, built-in lookahead limiter, meters, setlist/folder loading, `--validate` CLI polish |
 | later | Arrangement playback mode and editing, session→arrangement capture, tempo automation/time signatures, Ableton Link, recording/export, external OSC/MIDI control, extra CLAP instruments (Dexed, Stochas, Surge XT Effects are already installed) | — |
 
 ## 8. Environment (this machine)
