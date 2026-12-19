@@ -75,6 +75,18 @@ What this means in practice:
 - Surge XT drains its CLAP input events only at internal 32-sample block starts (`SURGE_COMPILE_BLOCK_SIZE=32`), so an event stamped for frame F takes effect at `floor(F/32)*32` — deterministic, up to 31 samples early (0.65 ms at 48 kHz). Host blocks must stay on 32-frame boundaries; non-multiple block sizes shift events up to 31 samples later. M1 settles the grid policy: accept the floor grid, pre-quantise stamps to nearest grid or never-early (`ceil`), or align generated events to the grid.
 - Go's scheduling jitter is absorbed by the lookahead window (50–100 ms); the audio callback never locks or allocates. An event is late (`late_event`) if it reaches the host after the host has started the 32-aligned block containing its effective frame, so Go can widen its lead if needed.
 
+### Cycles and cycle boundaries
+
+A **cycle** is Strudel's unit of pattern time (not a scene and not a clip's own loop length). The transport's musical position is a continuous real number of cycles that starts at 0 when playback begins and increases forever; it never resets on edits or scene changes.
+
+- A pattern is a pure function `Query(cycleStart, cycleEnd) → []Event` evaluated over unit intervals `[n, n+1)`. `note("c e g b")` places four events in every cycle; `<a b c d>` selects one per cycle; `*4` subdivides within a cycle.
+- **Cycle boundaries** are the instants where the cycle position is an integer: 1.0, 2.0, 3.0, … (the start of cycle N). They are the grid on which scene launches (`quantize`), hot reload, clip removal and patch changes take effect.
+- **Conversion to frames:** with `cps` cycles per second, a cycle lasts `1/cps` seconds or `sampleRate/cps` frames; the boundary of cycle N is at `originFrame + N * sampleRate / cps`, computed from the absolute cycle number so rounding never accumulates. Example: `cps: 0.5625` (135 BPM when one cycle = 4 beats) is 1.7778 s ≈ 85,333.33 frames per cycle at 48 kHz.
+- **“Applied at the next cycle boundary”:** a valid save or queued launch made during cycle 17 (say at 17.62) leaves the old session sounding through the end of cycle 17 and switches at 18.0. The cycle counter/phase continues; unedited tracks are not restarted, new patterns are evaluated from the boundary onward, and events at/after the boundary are scheduled ahead as frame-stamped events.
+- **Quantize:** `none` = immediately; `1/4` = next quarter-cycle boundary (one beat in the 4/4 convention); `1 cycle` = next integer cycle (default for YAML hot reload, which always uses the global 1-cycle boundary regardless of a clip's `cycles:` length); `4 cycles` = next multiple of 4 cycles.
+- Follow actions and arrangement positions count in these same cycles (`follow: { after: 8 }` = 8 cycles after entering the scene; arrangement `loop: [0, 64]` = cycles 0–64).
+- The boundary is frame-exact in Go's schedule, but events dispatched to Surge XT still resolve to Surge's 32-sample grid (`floor(frame/32)*32`), so an audible switch on a Surge track can be up to 31 samples early.
+
 ### Control protocol (v1 sketch)
 
 Unix domain socket, newline-delimited JSON, versioned.
