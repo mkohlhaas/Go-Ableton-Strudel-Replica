@@ -14,9 +14,9 @@ The user edits one `arrangement.yaml` in Neovim. The daemon notices every save, 
 | Topic | Decision |
 |---|---|
 | Control plane | **Go** — user's preferred language: YAML compiler, pattern engine, session/arrangement state, clock, `ctl` CLI, TUI, control-socket server. Go is **the application**; it holds all musical logic and user-facing behaviour |
-| Audio host | **Rust** (`clack-host`), an **appliance under the Go application**, kept small and stable behind a versioned protocol: CLAP loading, sample-accurate event dispatch, mixer, limiter, audio output. No YAML, pattern, scene or scheduling-policy knowledge lives here |
+| Audio host | **Rust** (`clack-host`), an **appliance under the Go application**, kept small and stable behind a versioned protocol: CLAP loading, frame-stamped event dispatch, mixer, limiter, audio output. No YAML, pattern, scene, alias or scheduling-policy knowledge lives here |
 | Surge hosting | One **Surge XT CLAP instance per track** (`/usr/lib/clap/Surge XT.clap`), patch loaded as CLAP plugin state, using the main `Output` port. Surge XT's internal Scene A/B stay a **patch-internal** matter, controlled by the patch's `Scene Mode` and `Active Scene` parameters (automation-capable like any other parameter); we do not route separate tracks into one instance via MIDI channels or use the per-scene `Scene A`/`Scene B` output ports as track buses (see "Surge XT scenes are not surge-seq scenes") |
-| Timing | Go owns musical time; the Rust host owns the sample clock. Events are sent stamped with absolute sample frames 50–100 ms ahead and dispatched at the stamped frame. Surge XT quantises CLAP events to its internal 32-sample block (`floor(frame/32)*32`, up to 31 samples early at 48 kHz); host blocks must be multiples of 32 (see `docs/m0-findings.md`) |
+| Timing | Go owns musical time; the Rust host owns the sample clock. Events are sent stamped with absolute sample frames 50–100 ms ahead. The host processes CLAP instances in fixed 32-aligned blocks (never splitting a plugin `process()` call at arbitrary event frames); Surge XT quantises events to its internal 32-sample block (`floor(frame/32)*32`, up to 31 samples early at 48 kHz). Host blocks must be multiples of 32 (see `docs/m0-findings.md`) |
 | Transports | **No OSC at runtime.** No `surge-xt-cli`, no `pw-link` wiring, no PipeWire `filter-chain`, no launcher script |
 | UI | **Neovim plugin (Lua)** as primary UI over a JSON state stream; **Go TUI** (Bubble Tea) built early as the maintainable first client and fallback; optional browser monitor much later. No Wails, no Svelte/TypeScript, no JavaScript runtime anywhere in the product |
 | Pattern language | **Go-native subset of Strudel**, extended later by adding Go combinators — never by embedding JS. Called "Strudel-compatible subset" with deviations documented |
@@ -35,12 +35,12 @@ The user edits one `arrangement.yaml` in Neovim. The daemon notices every save, 
 │  Unix socket server (NDJSON)   ·   ctl CLI   ·   Go TUI client                              │
 └───────────────┬──────────────────────────────────────────────▲──────────────────────────────┘
                 │ Unix socket, newline-delimited JSON           │ clock_info, param_list, errors,
-                │ configure / schedule / set_mixer / clock      │ late_event, xrun, state stream
+                │ configure / load_state / schedule / set_mixer │ late_event, xrun, state stream
                 ▼                                               │
 ┌────────────────────────────── surge-seq-host (Rust, audio) ──┴──────────────────────────────┐
-│  clack-host: N × Surge XT CLAP instances, patch via CLAP state                              │
-│  lock-free queue → audio callback: split block at event frames → render → gain/pan/mute →   │
-│  master gain → limiter → JACK/PipeWire out.  Exposes its sample counter as timing truth     │
+│  clack-host: N × Surge XT CLAP instances, opaque patch state bytes via CLAP state           │
+│  lock-free queue → audio callback: 32-aligned blocks, frame-stamped events → render →       │
+│  gain/pan/mute → master gain → limiter → JACK/PipeWire out. Sample counter = timing truth   │
 └─────────────────────────────────────────────────────────────────────────────────────────────┘
 
 Neovim plugin (Lua) ── reads the JSON state stream over the socket / `ctl watch --format json`
@@ -48,7 +48,7 @@ Neovim plugin (Lua) ── reads the JSON state stream over the socket / `ctl wa
 
 ### Why this shape
 
-The original Gemini design assumed Surge XT would execute timestamped OSC bundles at a future time. Surge XT ignores OSC bundle timetags (it processes each element immediately on receipt and applies it in the next audio callback), `/mnote` has no channel argument, and several OSC parameter paths and CLI flags were wrong. Moving Surge in-process as a CLAP plugin removes OSC, path guessing, per-instance process management and PipeWire plumbing, and gives sample-accurate note and parameter events plus in-host mixing.
+The original Gemini design assumed Surge XT would execute timestamped OSC bundles at a future time. Surge XT ignores OSC bundle timetags (it processes each element immediately on receipt and applies it in the next audio callback), `/mnote` has no channel argument, and several OSC parameter paths and CLI flags were wrong. Moving Surge in-process as a CLAP plugin removes OSC, path guessing, per-instance process management and PipeWire plumbing, and gives frame-stamped note and parameter events (Surge resolves them to its 32-sample grid) plus in-host mixing.
 
 **Go is the application; Rust is an appliance.** Everything that makes surge-seq *surge-seq* — YAML compilation and validation, the pattern engine, Session/Arrangement state, musical time and quantisation, scheduling policy, the control protocol's semantics, CLI/TUI — lives in Go. The Rust host (`surge-seq-host`) is a deliberately small, static, mostly-mechanical audio appliance behind a versioned protocol: it hosts CLAP plugin instances, owns the sample counter, turns scheduled note/parameter events into audio, mixes and outputs it, and reports factual events back (`clock_info`, `late_event`, `xrun`, `param_list`). It does not know what a clip, scene, cycle, pattern, alias or YAML file is, and its state is reconstructible from Go (`configure` + schedule). It can be kept simple enough to read in one sitting, replaced or restarted without touching the Go application, and its protocol evolves in versions rather than by leaking musical concepts into it.
 
@@ -71,17 +71,17 @@ What this means in practice:
 
 - Host sample counter (frames since stream start) is the single time base.
 - Go maps its cycle clock to absolute frames using `clock_info` (frame + timestamp), sends events ahead of time, and re-syncs periodically to absorb clock drift.
-- The host holds events and splits the audio block at event boundaries, dispatching note-ons/offs and parameter changes at the stamped frame. Mixer/other CLAP plugins see exact frames; Surge XT itself drains its CLAP input events only at internal 32-sample block starts (`SURGE_COMPILE_BLOCK_SIZE=32`), so an event stamped for frame F takes effect at `floor(F/32)*32` — deterministic, up to 31 samples early. Use host process blocks that are multiples of 32 (256/512); M1 decides whether to pre-quantise stamps (nearest grid, or never-early) or accept the grid.
-- Go's scheduling jitter is absorbed by the lookahead window; the audio callback never locks or allocates.
-- Later events are reported (`late_event`) so Go can widen its lead if needed.
+- The host processes each CLAP instance in fixed blocks whose size is a multiple of 32 frames (e.g. 128/256/512), starting at frame 0, and passes that block's events timestamped relative to its start. It does **not** split a plugin `process()` call at arbitrary event frames: Surge's internal `blockPos` persists across calls, so starting a call mid-quantum would push events to the next 32-frame boundary (late instead of the enclosing grid point). Host-owned mixing (gain/pan/mute/limiter) may still act per sample.
+- Surge XT drains its CLAP input events only at internal 32-sample block starts (`SURGE_COMPILE_BLOCK_SIZE=32`), so an event stamped for frame F takes effect at `floor(F/32)*32` — deterministic, up to 31 samples early (0.65 ms at 48 kHz). Host blocks must stay on 32-frame boundaries; non-multiple block sizes shift events up to 31 samples later. M1 settles the grid policy: accept the floor grid, pre-quantise stamps to nearest grid or never-early (`ceil`), or align generated events to the grid.
+- Go's scheduling jitter is absorbed by the lookahead window (50–100 ms); the audio callback never locks or allocates. An event is late (`late_event`) if it reaches the host after the host has started the 32-aligned block containing its effective frame, so Go can widen its lead if needed.
 
 ### Control protocol (v1 sketch)
 
 Unix domain socket, newline-delimited JSON, versioned.
 
-- Go → host: `configure(tracks, patches, gain/pan/mute)`, `schedule([{frame, track, kind: note_on | note_off | param, ...}])`, `set_mixer(...)`, `clock_info()`.
-- Host → Go: `started`, `param_list(patch)` (for alias validation), `late_event`, `xrun`, `error`, `clock_info`.
-- Control thread → audio thread through a lock-free ring buffer.
+- Go → host: `configure(tracks, patch_state_bytes, gain/pan/mute)`, `load_state(track, bytes)` (cycle-boundary patch change), `schedule([{frame, track, kind: note_on | note_off | param, id, value, ...}])`, `set_mixer(...)`, `clock_info()`. Go's patch loader reads project-relative patch files and decodes them (`Surge .fxp` → length-prefixed `sub3` blob, or raw `sub3`/XML) before sending opaque state bytes; the host only calls CLAP `state.load`.
+- Host → Go: `started`, `param_list` (raw CLAP parameter facts: id, name, module, flags, current value, display text; Go derives canonical keys and validates aliases), `late_event`, `xrun`, `error`, `clock_info`.
+- Control thread → audio thread through a lock-free ring buffer. Patch state loads run from the control thread (Surge enqueues them internally and applies them on its audio thread at the next internal block).
 - The daemon's client-facing stream (consumed by TUI and Neovim plugin): active scene, per-track active clip, cycle/beat, arrangement playhead, sounding-event source spans, buffer revision hash, errors with YAML line/column.
 
 ## 4. YAML (v1 sketch)
@@ -158,7 +158,7 @@ arrangement:            # optional, later milestone (read-only timeline first)
 - **Source rule (from day one).** Each track plays either its Session clip or its Arrangement content at any moment; launching a Session clip takes the track over; "back to arrangement" returns it. Both compile to the same sample-stamped events, so the Rust host is unaware of the difference.
 - **Follow actions** are scene-level: `after` counts cycles from entering the scene; `next` is another scene name, `self`, or `stop`. A scene without `follow` stays until replaced. No reserved scene names (`loop` is a legal scene name; looping is `self`).
 - **Keys.** `key: "1"`…`"9"` binds a scene; omitted keys are assigned 1–9 in listed order. Launch is queued to the next `quantize` boundary and resets the follow counter. Space = play/stop, `Esc` = all notes off.
-- **Aliases** resolve against the parameter list the host reports from the loaded CLAP instance. Canonical keys are display-name slugs derived from the CLAP name + module, collision-free over all 775 Surge XT 1.3.4 parameters: `filter/1/cutoff`, `waveshaper/drive`, `volume`, `global/volume`, B-scene params prefixed with `b/` (`docs/m0-findings.md` §5). The wire protocol still uses numeric CLAP parameter IDs. Surge's internal scene controls are reachable the same way: `active/scene` and `scene/mode` are ordinary parameters (see "Surge XT scenes are not surge-seq scenes").
+- **Aliases** resolve against a canonical key catalog. All 775 Surge XT parameters exist with the same names and CLAP IDs regardless of the loaded patch (only values change), so Go embeds a static key → CLAP-ID catalog generated from the M0 probe (`m0-probe params --json`) for offline validation (`--validate`), and cross-checks it against the host's live raw `param_list` for version mismatches. Canonical keys are display-name slugs derived from the CLAP name + module, collision-free over all 775 Surge XT 1.3.4 parameters: `filter/1/cutoff`, `waveshaper/drive`, `volume`, `global/volume`, B-scene params prefixed with `b/` (`docs/m0-findings.md` §5). Go owns key derivation and alias resolution; the wire protocol uses numeric CLAP parameter IDs. Parameter values are normalised `0..1` (Surge's CLAP `default_value` is unreliable, so initial/current values come from `get_value`); human-readable units come from CLAP `value_to_text` for display only. Surge's internal scene controls are reachable the same way: `active/scene` and `scene/mode` are ordinary parameters (see "Surge XT scenes are not surge-seq scenes").
 - **Arrangement playback** starts only in arrangement mode (switch to be defined when Arrangement playback is built); the first version shows it read-only.
 
 ### Hot reload semantics (Neovim workflow)
@@ -166,9 +166,10 @@ arrangement:            # optional, later milestone (read-only timeline first)
 - Watch the **parent directory** of the target file (Neovim saves via temp-file + rename), filter by filename, ignore `.swp`, `~` backups, `4913` probes.
 - Debounce ~100–200 ms, then read + compile the whole file.
 - `autoplay`, `start`, `key` are read when the clock starts; editing them mid-set does not move the transport.
-- Everything else (pattern text, clips, scenes, follow targets, aliases, gain/pan) is recompiled on save and applied at the **next cycle boundary**. The musical clock and phase never reset.
+- Everything else (pattern text, clips, scenes, follow targets, aliases, patch, gain/pan) is recompiled on save and applied at the **next cycle boundary**. The musical clock and phase never reset.
+- **Patch changes are destructive and boundary-only.** A changed `patch:` is decoded by Go and sent via `load_state` at the next cycle boundary, ordered before that cycle's notes. Surge applies an active-instance state load at its next internal block and calls `stopSound()`, cutting release tails and possibly retriggering held notes; it is not a sample-accurate stream event and is never applied mid-cycle. The exact ordering (state load vs. the first new note at the boundary) is verified in M1.
 - Removed active clip → silent at the boundary; removed active scene → stops at the boundary.
-- Invalid file (YAML error, unknown function, bad alias, unresolved clip) → old session keeps playing, nothing changes, error with line/column shown in diagnostics/status and logged.
+- Invalid file (YAML error, unknown function, bad alias, unresolved clip, unreadable/invalid patch) → old session keeps playing, nothing changes, error with line/column shown in diagnostics/status and logged.
 - `surge-seq --validate file.yaml` runs the same compiler without audio.
 
 ## 5. Pattern language (Strudel-compatible subset)
@@ -203,8 +204,8 @@ arrangement:            # optional, later milestone (read-only timeline first)
 | | Deliverable | Done when |
 |---|---|---|
 | **M0** ✅ done | Rust CLAP probe (offline) | Loads `/usr/lib/clap/Surge XT.clap`, enumerates parameters, loads a factory `.fxp` (patches in `/usr/share/surge-xt/patches_factory/`) via CLAP state, renders a note to WAV at 48 kHz, and a frame-stamped parameter change lands in the audio — without an audio device. Settles patch-state loading, parameter-event timing and the alias key format. Completed: `host/src/bin/probe.rs`, results in `docs/m0-findings.md` |
-| **M1** | Audio host + protocol + timing test | Live JACK/PipeWire output, 1–4 Surge instances, Unix-socket control; loopback recording confirms onsets at requested frames under the agreed timing policy (including Surge's 32-sample grid); no xruns at 128 frames; late-event/xrun reporting |
-| **M2** | Go core + TUI | YAML v1 compile/validate with spans, pattern engine + conformance vectors, clock→frame mapping, quantized scene launch, follow actions, panic; fsnotify hot reload (debounced, directory watch, invalid-save retention); testable against a fake host; minimal TUI visible |
+| **M1** | Audio host + protocol + timing test | Live JACK/PipeWire output, 1–4 Surge instances, Unix-socket control, raw `param_list`, patch state loading and live boundary ordering; loopback recording confirms onsets at requested frames under the agreed timing policy (including Surge's 32-sample grid); no xruns at 128 frames; late-event/xrun reporting |
+| **M2** | Go core + TUI | YAML v1 compile/validate with spans (including embedded Surge parameter catalog for alias checks), pattern engine + conformance vectors, clock→frame mapping, quantized scene launch, follow actions, panic; fsnotify hot reload (debounced, directory watch, invalid-save retention); testable against a fake host; minimal TUI visible |
 | **M3** | Neovim plugin | State stream consumed; in-buffer highlights with revision guard; Now Playing, Session and Arrangement panels; diagnostics; keymaps |
 | **M4** | Rig polish | Host supervision/restart with state restore, patch/alias validation from the host param list, built-in lookahead limiter, meters, setlist/folder loading, `--validate` |
 | later | Arrangement playback mode and editing, session→arrangement capture, tempo automation/time signatures, Ableton Link, recording/export, external OSC/MIDI control, extra CLAP instruments (Dexed, Stochas, Surge XT Effects are already installed) | — |
@@ -225,6 +226,7 @@ Settled in M0 (details and repro in `docs/m0-findings.md`):
 
 Still open:
 - M1 timing policy for Surge's 32-sample grid: accept, nearest-grid, or never-early.
+- Live patch-change ordering at cycle boundaries (state load vs. boundary notes; Surge's `stopSound`/retrigger behaviour).
 - Audio backend choice: JACK through PipeWire vs `cpal` (behind a small backend trait).
 - Limiter: small built-in lookahead limiter vs hosting a CLAP limiter.
 - CPU headroom with N instances at 128/256 frames on the target machine.
@@ -236,7 +238,7 @@ Still open:
 
 - OSC bundle timetags are ignored by Surge XT → sample-accurate lookahead via NTP bundles does not work; replaced by in-process CLAP hosting with sample-stamped events.
 - `/mnote` / `/mnote/rel` take `pitch, velocity, [noteID]` — no channel; the `channel: 0.0/1.0` Scene A/B routing was invalid; replaced by one instance per track.
-- Parameter addresses (`/param/a_filter_1_cutoff`, `/param/global_volume`, …) did not match Surge's real spec (`/param/a/filter/1/cutoff`, `/param/global/volume`, …); not all parameters are 0–1 floats; `/patch/load_user` is for the user patch dir, factory patches need `/patch/load` or `--init-patch`. All OSC path handling is gone; aliases resolve against real CLAP parameters.
+- Parameter addresses (`/param/a_filter_1_cutoff`, `/param/global_volume`, …) did not match Surge's real spec (`/param/a/filter/1/cutoff`, `/param/global/volume`, …); Surge's OSC parameter ranges were not all 0–1 floats (CLAP exposes all 775 as normalised 0–1); `/patch/load_user` is for the user patch dir, factory patches need `/patch/load` or `--init-patch`. All OSC path handling is gone; aliases resolve against real CLAP parameters.
 - `surge-xt-cli` launcher used wrong flags (`--audio-interface=JACK`, no `--osc-in-port`) and hand-written `SurgeXTConfig.xml`; no longer relevant.
 - Datastar + gomponents in Wails was an impedance mismatch; Wails/Svelte/TS were later dropped entirely for a headless daemon + Neovim plugin + Go TUI.
 - PipeWire `filter-chain` "zero added latency" claim was overstated; mixing now lives in the audio host.
